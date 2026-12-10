@@ -23,7 +23,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -41,15 +40,6 @@ SYSTEM_ARG_MAX = 120_000
 
 MAX_CONCURRENCY = int(config.PROPOSER_CONCURRENCY)
 _SEM = threading.BoundedSemaphore(MAX_CONCURRENCY) if MAX_CONCURRENCY > 0 else None
-
-
-_DROP_ENV = (
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_BEDROCK_BASE_URL",
-    "CLAUDE_CODE_USE_BEDROCK",
-)
 
 
 def _obj(d: dict, key: str) -> dict:
@@ -107,7 +97,8 @@ class Proposer:
             from ..substrate.codex_login import login_environment
 
             return login_environment()
-        e = {k: v for k, v in os.environ.items() if k not in _DROP_ENV}
+        keep = () if self.spec.kind == "claude_cli" else config.provider_keys(self.spec.model)
+        e = config.scrub_env(keep=keep)
         if self.spec.kind == "claude_cli":
             e.update(
                 {
@@ -163,9 +154,12 @@ class Proposer:
                 if context_dir and Path(context_dir).is_dir():
                     shutil.copytree(context_dir, tmp / "context", dirs_exist_ok=True)
                 with _SEM if _SEM is not None else contextlib.nullcontext():
-                    text, cost, err = getattr(self, f"_{self.spec.kind}")(
-                        tmp, mission, system, wall
-                    )
+                    dispatch = {
+                        "claude_cli": self._claude_cli,
+                        "codex_cli": self._codex_cli,
+                        "opencode": self._opencode,
+                    }
+                    text, cost, err = dispatch[self.spec.kind](tmp, mission, system, wall)
                 spent_usd += cost
                 if not text.strip():
                     last = err or "empty reply"
@@ -312,10 +306,12 @@ class Proposer:
             timeout=wall,
         )
         cost = _opencode_cost(p.stdout)
+        text, err = _opencode_stdout(p.stdout)
+        if err:
+            return "", cost, err
         ans = out / "answer.md"
         if ans.is_file() and ans.read_text(errors="replace").strip():
             return ans.read_text(errors="replace"), cost, ""
-        text, err = _opencode_stdout(p.stdout)
         if text.strip():
             return text, cost, ""
         tail = _strip_oc_banner(p.stderr or "").strip()[-300:]
